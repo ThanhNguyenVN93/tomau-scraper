@@ -1,0 +1,35 @@
+name: Release
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build Release
+        run: dotnet build --configuration Release
+      - name: Package Release Zip
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $stage = "release_stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "bin/Release/net472/ToMauScraper.exe" $stage
+          if (Test-Path "bin/Release/net472/ToMauScraper.exe.config") {
+            Copy-Item "bin/Release/net472/ToMauScraper.exe.config" $stage
+          }
+          Compress-Archive -Path "$stage/*" -DestinationPath "ToMauScraper-$tag-win.zip" -Force
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" "ToMauScraper-${{ github.ref_name }}-win.zip" --title "${{ github.ref_name }}" --generate-notes
