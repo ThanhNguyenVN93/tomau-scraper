@@ -20,7 +20,7 @@ namespace ToMauScraper
 {
     public partial class Form1 : Form
     {
-        private const string AppVersion = "1.0.8";
+        private const string AppVersion = "1.0.9";
         private const string GithubRepo = "ThanhNguyenVN93/tomau-scraper";
 
         private static readonly HttpClient _http = new HttpClient();
@@ -56,6 +56,7 @@ namespace ToMauScraper
         private ProgressBar progressBar;
         private Label lblStatus;
         private LinkLabel lnkOpenFolder;
+        private LinkLabel lnkCachedOffline;
         private LinkLabel lnkClearCache;
         private FlowLayoutPanel flowPanel;
         private Panel topPanel;
@@ -614,6 +615,17 @@ namespace ToMauScraper
             };
             lnkClearCache.Click += (s, e) => ClearDiskCacheWithConfirm();
 
+            lnkCachedOffline = new LinkLabel
+            {
+                Text = "📦 Cache đã lưu",
+                AutoSize = true,
+                Dock = DockStyle.Right,
+                TextAlign = ContentAlignment.MiddleRight,
+                Padding = new Padding(0, 6, 14, 0),
+                LinkColor = Color.FromArgb(52, 152, 219)
+            };
+            lnkCachedOffline.Click += async (s, e) => await ShowCachedSearchesDialogAsync();
+
             lnkOpenFolder = new LinkLabel
             {
                 Text = "📂 Mở thư mục",
@@ -626,7 +638,7 @@ namespace ToMauScraper
             };
             lnkOpenFolder.Click += (s, e) => OpenLastSavedFolder();
 
-            statusPanel.Controls.AddRange(new Control[] { progressBar, lblStatus, lnkOpenFolder, lnkClearCache, lnkCheckUpdate });
+            statusPanel.Controls.AddRange(new Control[] { progressBar, lblStatus, lnkOpenFolder, lnkCachedOffline, lnkClearCache, lnkCheckUpdate });
             this.Controls.Add(statusPanel);
 
             // Filter & pagination bar (ẩn cho tới khi có kết quả)
@@ -806,10 +818,10 @@ namespace ToMauScraper
                 }
                 else
                 {
-                    // 1. Search page → get category URLs
+                    // 1. Search page → get category URLs (có retry khi mạng chập chờn)
                     string encoded = Uri.EscapeDataString(kw);
                     string searchUrl = $"https://tomau.vn/?s={encoded.Replace("%20", "+")}";
-                    using var searchResp = await _http.GetAsync(searchUrl, ct);
+                    using var searchResp = await GetWithRetryAsync(searchUrl, ct);
                     searchResp.EnsureSuccessStatusCode();
                     string searchHtml = await searchResp.Content.ReadAsStringAsync();
                     ct.ThrowIfCancellationRequested();
@@ -840,7 +852,7 @@ namespace ToMauScraper
                         await throttle.WaitAsync(ct);
                         try
                         {
-                            using var catResp = await _http.GetAsync(cat.Url, ct);
+                            using var catResp = await GetWithRetryAsync(cat.Url, ct);
                             if (!catResp.IsSuccessStatusCode) return new List<TrainhItem>();
                             string catHtml = await catResp.Content.ReadAsStringAsync();
                             var items = ParseCategoryItems(catHtml, cat.Name);
@@ -901,7 +913,29 @@ namespace ToMauScraper
             catch (Exception ex)
             {
                 if (ReferenceEquals(_searchCts, cts) && !IsDisposed)
-                    SetStatus(DescribeNetworkError(ex), false);
+                {
+                    // Stale cache fallback khi tomau.vn không kết nối được hoặc timeout
+                    var stale = TryLoadCache(kw, ignoreTtl: true);
+                    if (stale != null && stale.Items.Count > 0)
+                    {
+                        _allSearchItems.Clear();
+                        _allSearchItems.AddRange(stale.Items.Select(ci => new TrainhItem
+                        {
+                            Name = ci.Name,
+                            Category = ci.Category,
+                            PageUrl = ci.PageUrl,
+                            ThumbnailUrl = ci.ThumbnailUrl
+                        }));
+                        PopulateCategoryFilter();
+                        await ApplyCategoryFilterAsync(resetLimit: true, externalCt: ct);
+                        if (!ct.IsCancellationRequested && !IsDisposed)
+                            SetStatus($"⚠ tomau.vn không phản hồi — đang hiển thị {stale.Items.Count} tranh từ cache cũ", false);
+                    }
+                    else
+                    {
+                        SetStatus(DescribeNetworkError(ex), false);
+                    }
+                }
             }
             finally
             {
@@ -1191,7 +1225,7 @@ namespace ToMauScraper
                     Bitmap bmp = LoadThumbFromDiskCache(pair.Item.ThumbnailUrl);
                     if (bmp == null)
                     {
-                        using var resp = await _http.GetAsync(pair.Item.ThumbnailUrl, ct).ConfigureAwait(false);
+                        using var resp = await GetWithRetryAsync(pair.Item.ThumbnailUrl, ct).ConfigureAwait(false);
                         if (!resp.IsSuccessStatusCode) return;
                         var bytes = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
                         using var ms = new MemoryStream(bytes);
@@ -2116,10 +2150,13 @@ namespace ToMauScraper
             if (!IsSafeHttpUrl(url)) return null;
             try
             {
-                using var req = new HttpRequestMessage(HttpMethod.Get, url);
-                if (IsSafeHttpUrl(refererUrl))
-                    req.Headers.Referrer = new Uri(refererUrl);
-                using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                using var resp = await SendWithRetryAsync(() =>
+                {
+                    var req = new HttpRequestMessage(HttpMethod.Get, url);
+                    if (IsSafeHttpUrl(refererUrl))
+                        req.Headers.Referrer = new Uri(refererUrl);
+                    return req;
+                }, ct).ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode) return null;
                 var bytes = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
                 return IsValidImage(bytes) ? bytes : null;
@@ -2151,7 +2188,7 @@ namespace ToMauScraper
             if (!IsAllowedTomauUrl(item.PageUrl)) return null;
             try
             {
-                using var resp = await _http.GetAsync(item.PageUrl, ct).ConfigureAwait(false);
+                using var resp = await GetWithRetryAsync(item.PageUrl, ct).ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode) return null;
                 string html = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
                 // Look for the main content image (og:image or biggest img in content)
@@ -2300,13 +2337,173 @@ namespace ToMauScraper
             return Path.Combine(CacheDir, $"{safeKey}_{shortHash}.json");
         }
 
-        private static CachedResult TryLoadCache(string keyword)
+        // ─── HTTP Auto-Retry helper cho lỗi mạng tạm thời / 429 / 5xx ─────────
+        private static Task<HttpResponseMessage> GetWithRetryAsync(string url, CancellationToken ct = default, int maxRetries = 2)
+            => SendWithRetryAsync(() => new HttpRequestMessage(HttpMethod.Get, url), ct, maxRetries);
+
+        private static async Task<HttpResponseMessage> SendWithRetryAsync(
+            Func<HttpRequestMessage> requestFactory,
+            CancellationToken ct = default,
+            int maxRetries = 2)
+        {
+            int[] backoffMs = { 500, 1500 };
+            for (int attempt = 0; ; attempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+                HttpResponseMessage resp = null;
+                try
+                {
+                    using var req = requestFactory();
+                    resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                    int code = (int)resp.StatusCode;
+                    bool transient = code == 429 || code == 500 || code == 502 || code == 503 || code == 504;
+                    if (!transient || attempt >= maxRetries)
+                        return resp;
+
+                    resp.Dispose();
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    resp?.Dispose();
+                    throw;
+                }
+                catch (Exception ex) when ((ex is HttpRequestException || ex is TaskCanceledException) && attempt < maxRetries)
+                {
+                    resp?.Dispose();
+                }
+
+                int delay = backoffMs[Math.Min(attempt, backoffMs.Length - 1)];
+                await Task.Delay(delay, ct).ConfigureAwait(false);
+            }
+        }
+
+        // ─── Duyệt Cache Offline (xem lại các từ khóa đã lưu khi mất mạng) ──────
+        private async Task ShowCachedSearchesDialogAsync()
+        {
+            var entries = ListCachedSearches();
+            if (entries.Count == 0)
+            {
+                MessageBox.Show("Chưa có dữ liệu tìm kiếm nào được lưu trong cache.",
+                    "Cache đã lưu", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string selectedPath = null;
+            string selectedTitle = null;
+
+            using (var dlg = new Form
+            {
+                Text = "Cache tìm kiếm đã lưu (Offline)",
+                Size = new Size(460, 380),
+                StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                Icon = this.Icon
+            })
+            {
+                var listBox = new ListBox
+                {
+                    Dock = DockStyle.Fill,
+                    Font = new Font("Segoe UI", 9.5f),
+                    IntegralHeight = false
+                };
+                foreach (var entry in entries)
+                    listBox.Items.Add(entry.Display);
+                listBox.SelectedIndex = 0;
+
+                var btnOpen = new Button
+                {
+                    Text = "Mở bộ tranh này",
+                    Dock = DockStyle.Bottom,
+                    Height = 36,
+                    FlatStyle = FlatStyle.Flat,
+                    BackColor = Color.FromArgb(41, 182, 246),
+                    ForeColor = Color.White,
+                    Font = CardButtonFont,
+                    Cursor = Cursors.Hand
+                };
+                btnOpen.FlatAppearance.BorderSize = 0;
+
+                void AcceptSelection()
+                {
+                    int idx = listBox.SelectedIndex;
+                    if (idx < 0 || idx >= entries.Count) return;
+                    selectedPath = entries[idx].Path;
+                    selectedTitle = entries[idx].Keyword;
+                    dlg.DialogResult = DialogResult.OK;
+                    dlg.Close();
+                }
+
+                btnOpen.Click += (s, e) => AcceptSelection();
+                listBox.DoubleClick += (s, e) => AcceptSelection();
+
+                dlg.Controls.Add(listBox);
+                dlg.Controls.Add(btnOpen);
+                dlg.AcceptButton = btnOpen;
+
+                if (dlg.ShowDialog(this) != DialogResult.OK || string.IsNullOrEmpty(selectedPath))
+                    return;
+            }
+
+            var cached = LoadCacheFromFile(selectedPath, ignoreTtl: true);
+            if (cached == null || cached.Items == null || cached.Items.Count == 0)
+            {
+                MessageBox.Show("File cache này bị lỗi hoặc trống.", "Cache", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            _searchCts?.Cancel();
+            _thumbCts?.Cancel();
+            ClearCards();
+            _allSearchItems = cached.Items.Select(ci => new TrainhItem
+            {
+                Name = ci.Name,
+                Category = ci.Category,
+                PageUrl = ci.PageUrl,
+                ThumbnailUrl = ci.ThumbnailUrl
+            }).ToList();
+
+            PopulateCategoryFilter();
+            await ApplyCategoryFilterAsync(resetLimit: true);
+            if (!IsDisposed)
+                SetStatus($"📦 (Offline) Đang hiển thị {_allSearchItems.Count} tranh từ cache \"{selectedTitle}\"", false);
+        }
+
+        private static List<(string Keyword, string Display, string Path)> ListCachedSearches()
+        {
+            var list = new List<(string Keyword, string Display, string Path)>();
+            try
+            {
+                if (!Directory.Exists(CacheDir)) return list;
+                var files = new DirectoryInfo(CacheDir)
+                    .EnumerateFiles("*.json", SearchOption.TopDirectoryOnly)
+                    .OrderByDescending(f => f.LastWriteTimeUtc);
+
+                foreach (var f in files)
+                {
+                    var cached = LoadCacheFromFile(f.FullName, ignoreTtl: true);
+                    if (cached == null || cached.Items == null || cached.Items.Count == 0) continue;
+                    string kw = !string.IsNullOrWhiteSpace(cached.Keyword)
+                        ? cached.Keyword
+                        : Path.GetFileNameWithoutExtension(f.Name);
+                    string display = $"{kw} — {cached.Items.Count} tranh ({f.LastWriteTime:dd/MM HH:mm})";
+                    list.Add((kw, display, f.FullName));
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        private static CachedResult TryLoadCache(string keyword, bool ignoreTtl = false)
+            => LoadCacheFromFile(CacheFilePath(keyword), ignoreTtl);
+
+        private static CachedResult LoadCacheFromFile(string path, bool ignoreTtl)
         {
             try
             {
-                string path = CacheFilePath(keyword);
                 if (!File.Exists(path)) return null;
-                if (DateTime.UtcNow - File.GetLastWriteTimeUtc(path) > CacheTtl) return null;
+                if (!ignoreTtl && DateTime.UtcNow - File.GetLastWriteTimeUtc(path) > CacheTtl) return null;
 
                 using var fs = File.OpenRead(path);
                 var serializer = new DataContractJsonSerializer(typeof(CachedResult));
@@ -2326,6 +2523,7 @@ namespace ToMauScraper
                 Directory.CreateDirectory(CacheDir);
                 var data = new CachedResult
                 {
+                    Keyword = keyword.Trim(),
                     CategoryCount = categoryCount,
                     Items = items.Select(i => new CachedItem
                     {
@@ -2431,6 +2629,7 @@ namespace ToMauScraper
             btnSearch.Enabled = !busy;
             btnRefresh.Enabled = !busy;
             btnFavorites.Enabled = !busy;
+            lnkCachedOffline.Enabled = !busy;
             cmbCategory.Enabled = !busy;
             btnLoadMore.Enabled = !busy;
             chkSelectAll.Enabled = !busy;
@@ -2551,6 +2750,7 @@ namespace ToMauScraper
     [DataContract]
     public class CachedResult
     {
+        [DataMember] public string Keyword { get; set; }
         [DataMember] public int CategoryCount { get; set; }
         [DataMember] public List<CachedItem> Items { get; set; }
     }
